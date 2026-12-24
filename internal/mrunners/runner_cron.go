@@ -36,8 +36,13 @@ func (r *actionCron) Do(ctx context.Context) (err error) {
 	defer r.Print("controller exited")
 	defer rg.Guard(&err)
 
+	if ctx.Err() != nil {
+		return nil
+	}
 	if r.Unit.Immediate {
-		err = r.PanicOnCritical("failed executing", r.Execute())
+		if err = r.Execute(ctx); err != nil || ctx.Err() != nil {
+			return err
+		}
 	}
 
 	cr := cron.New(cron.WithLogger(cron.PrintfLogger(r.Logger)))
@@ -52,10 +57,13 @@ func (r *actionCron) Do(ctx context.Context) (err error) {
 		cr.AddFunc(
 			r.Unit.Cron,
 			func() {
+				if ctx.Err() != nil {
+					return
+				}
 				r.Print("triggered")
 				if err := func() (err error) {
 					defer rg.Guard(&err)
-					return r.PanicOnCritical("failed executing", r.Execute())
+					return r.Execute(ctx)
 				}(); err != nil {
 					if chErr != nil {
 						select {
@@ -74,6 +82,9 @@ func (r *actionCron) Do(ctx context.Context) (err error) {
 		select {
 		case <-ctx.Done():
 		case err = <-chErr:
+			if r.OnCritical != nil {
+				r.OnCritical(err)
+			}
 		}
 	} else {
 		<-ctx.Done()

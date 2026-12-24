@@ -15,7 +15,8 @@ var (
 )
 
 const (
-	NameMinit = "minit"
+	NameMinit   = "minit"
+	maxReplicas = 65535 // bound allocations before expanding a unit
 
 	FilterPrefixGroup = "@"
 	FilterPrefixKind  = "&"
@@ -48,10 +49,6 @@ func Load(opts LoadOptions) (output []Unit, skipped []Unit, err error) {
 	}
 
 	if opts.Env != nil {
-		if unit, ok := rg.Must2(LoadEnv(opts.Env)); ok {
-			units = append(units, unit)
-		}
-
 		for _, infix := range DetectEnvInfixes(opts.Env) {
 			if unit, ok := rg.Must2(LoadEnvWithInfix(opts.Env, infix)); ok {
 				units = append(units, unit)
@@ -119,6 +116,10 @@ func Load(opts LoadOptions) (output []Unit, skipped []Unit, err error) {
 			for i := 0; i < unit.Count; i++ {
 				subUnit := unit
 				subUnit.Name = unit.Name + "-" + strconv.Itoa(i+1)
+				if _, exists := names[subUnit.Name]; exists {
+					return nil, nil, fmt.Errorf("duplicated unit name %q after expanding %q", subUnit.Name, unit.Name)
+				}
+				names[subUnit.Name] = struct{}{}
 				subUnit.Count = 1
 				duplicateMap(&subUnit.Env)
 				subUnit.Env["MINIT_UNIT_NAME"] = subUnit.Name

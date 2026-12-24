@@ -1,7 +1,6 @@
 package munit
 
 import (
-	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,8 +16,6 @@ func TestDetectEnvInfixes(t *testing.T) {
 	}
 
 	infixes := DetectEnvInfixes(env)
-	sort.StringSlice(infixes).Sort()
-
 	require.Equal(t, []string{"B", "MAIN"}, infixes)
 }
 
@@ -37,7 +34,7 @@ func TestLoadEnvWithInfix(t *testing.T) {
 		"MINIT_UNIT_A2_CHARSET":       "gbk",
 		"MINIT_UNIT_A2_ENV":           "a=b;c=d",
 		"MINIT_UNIT_A2_CRITICAL":      "true",
-		"MINIT_UNIT_A2_SUCCESS_CODES": "114,514",
+		"MINIT_UNIT_A2_SUCCESS_CODES": "114,214",
 		"MINIT_UNIT_A3_COMMAND":       "echo 'hello world'",
 		"MINIT_UNIT_A3_KIND":          "once",
 		"MINIT_UNIT_A3_BLOCKING":      "false",
@@ -62,12 +59,9 @@ func TestLoadEnvWithInfix(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, Unit{
-		Kind: KindCron,
-		Name: "a2",
-		Command: []string{
-			"echo",
-			"hello world",
-		},
+		Kind:      KindCron,
+		Name:      "a2",
+		Command:   []string{"echo 'hello world'"},
 		Immediate: true,
 		Cron:      "* * * * *",
 		Group:     "abc",
@@ -80,7 +74,7 @@ func TestLoadEnvWithInfix(t *testing.T) {
 			"c": "d",
 		},
 		Critical:     true,
-		SuccessCodes: []int{114, 514},
+		SuccessCodes: []int{114, 214},
 	}, unit)
 
 	blockingTrue := false
@@ -109,31 +103,5 @@ func TestLoadEnvWithInfix(t *testing.T) {
 			"hello.txt",
 			"world.txt",
 		},
-	}, unit)
-}
-
-func TestLoadEnv(t *testing.T) {
-	env := map[string]string{
-		"MINIT_MAIN":         "hello 'world destroyer'",
-		"MINIT_MAIN_KIND":    "cron",
-		"MINIT_MAIN_NAME":    "test-main",
-		"MINIT_MAIN_CRON":    "1 2 3 4 5",
-		"MINIT_MAIN_GROUP":   "bbb",
-		"MINIT_MAIN_CHARSET": "gbk",
-	}
-
-	unit, ok, err := LoadEnv(env)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, Unit{
-		Kind:  "cron",
-		Name:  "test-main",
-		Cron:  "1 2 3 4 5",
-		Group: "bbb",
-		Command: []string{
-			"hello",
-			"world destroyer",
-		},
-		Charset: "gbk",
 	}, unit)
 }

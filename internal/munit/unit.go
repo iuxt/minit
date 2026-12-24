@@ -2,6 +2,7 @@ package munit
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/yankeguo/minit/internal/mexec"
 	"github.com/yankeguo/minit/internal/mlog"
@@ -58,6 +59,16 @@ type Unit struct {
 func (u Unit) RequireCommand() error {
 	if len(u.Command) == 0 {
 		return errors.New("missing unit field 'command': unit must specify at least one command")
+	}
+	if u.Shell != "" {
+		if _, err := mexec.ParseShell(u.Shell); err != nil {
+			return err
+		}
+		if strings.TrimSpace(strings.Join(u.Command, "\n")) == "" {
+			return errors.New("empty shell script")
+		}
+	} else if strings.TrimSpace(u.Command[0]) == "" {
+		return errors.New("empty executable in command")
 	}
 	return nil
 }

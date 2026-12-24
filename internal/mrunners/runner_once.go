@@ -12,6 +12,7 @@ func init() {
 		defer rg.Guard(&err)
 		rg.Must0(opts.Unit.RequireCommand())
 
+		runner.Background = opts.Unit.Blocking != nil && !*opts.Unit.Blocking
 		runner.Action = &actionOnce{RunnerOptions: opts}
 		return
 	})
@@ -26,16 +27,5 @@ func (r *actionOnce) Do(ctx context.Context) (err error) {
 	defer r.Print("controller exited")
 	defer rg.Guard(&err)
 
-	if r.Unit.Blocking != nil && !*r.Unit.Blocking {
-		go func() {
-			var err error
-			defer rg.Guard(&err)
-			err = r.PanicOnCritical("failed executing (non-blocking)", r.Execute())
-		}()
-		return
-	}
-
-	err = r.PanicOnCritical("failed executing", r.Execute())
-
-	return
+	return r.Execute(ctx)
 }

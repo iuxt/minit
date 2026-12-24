@@ -1,16 +1,10 @@
-ARG VERSION="unknown"
-
-FROM golang:1.23 AS builder
-
-ARG VERSION
-
-ENV CGO_ENABLED="0"
+FROM golang:1.24.5 AS builder
 
 WORKDIR /go/src/app
 
 ADD . .
 
-RUN go build -ldflags="-X main.AppVersion=${VERSION}" -o /minit
+RUN python3 scripts/build.py -o /minit
 
 FROM busybox
 

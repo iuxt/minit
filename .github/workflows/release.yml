@@ -1,50 +1,108 @@
 name: release
 
 on:
-  workflow_dispatch: {}
   push:
-    branches:
-      - main
-    tags:
-      - "v*.*.*"
+    branches: [main]
+    paths: [VERSION]
+    tags: ["v*.*.*"]
   pull_request:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build Linux binaries and checksums
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH="$arch" ./scripts/build.py -o "dist/minit-linux-$arch"
+          done
+          cd dist
+          sha256sum minit-linux-amd64 minit-linux-arm64 > SHA256SUMS
+      - name: Publish release for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(./scripts/version.py get)"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            if [[ "$(git rev-list -n 1 "refs/tags/$tag")" != "$GITHUB_SHA" ]]; then
+              echo "::error::$tag already points to another commit. Bump VERSION."
+              exit 1
+            fi
+            if gh release view "$tag" >/dev/null; then
+              echo "Release $tag already exists."
+              exit 0
+            fi
+          fi
+          gh release create "$tag" dist/minit-linux-{amd64,arm64} dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "minit $tag" --generate-notes
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      id-token: write
 
     steps:
       - name: checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
         with:
           submodules: recursive
 
+      - uses: docker/setup-qemu-action@v4
       - name: docker-setup
-        uses: docker/setup-buildx-action@v2
+        uses: docker/setup-buildx-action@v4
         with:
           platforms: linux/amd64,linux/arm64
 
       - name: docker-login-ghcr
-        uses: docker/login-action@v2
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Select optional registries
+        id: registries
+        if: github.event_name != 'pull_request'
+        env:
+          HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          HAS_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+        run: |
+          echo "dockerhub=$HAS_DOCKERHUB" >> "$GITHUB_OUTPUT"
+          echo "quay=$HAS_QUAY" >> "$GITHUB_OUTPUT"
+
       - name: docker-login-dockerhub
-        uses: docker/login-action@v2
+        if: steps.registries.outputs.dockerhub == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ github.actor }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: docker-login-quay
-        uses: docker/login-action@v2
+        if: steps.registries.outputs.quay == 'true'
+        uses: docker/login-action@v4
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USERNAME }}
@@ -52,12 +110,12 @@ jobs:
 
       - name: docker-meta
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v6
         with:
           images: |-
             ghcr.io/${{ github.repository }}
-            quay.io/${{ github.repository }}
-            ${{ github.repository }}
+            name=quay.io/${{ github.repository }},enable=${{ steps.registries.outputs.quay == 'true' }}
+            name=${{ github.repository }},enable=${{ steps.registries.outputs.dockerhub == 'true' }}
           tags: |-
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=pr,enable=${{ github.event_name == 'pull_request' }}
@@ -67,14 +125,12 @@ jobs:
 
       - name: docker-build-and-push
         id: build-and-push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          build-args: |
-            VERSION=${{github.ref_name}}@${{github.sha}}
           pull: true
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

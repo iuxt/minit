@@ -81,6 +81,15 @@ func (r *actionRender) doFile(_ context.Context, src string, dst string, env map
 	return
 }
 
+func (r *actionRender) regularFile(name string) bool {
+	info, err := os.Stat(name)
+	if err != nil {
+		r.PanicOnCritical("failed checking matched file", err)
+		return false
+	}
+	return info.Mode().IsRegular()
+}
+
 func (r *actionRender) addTask3(tasks map[[2]string]struct{}, dirSrc, match, dirDst string) (err error) {
 	if dirSrc == "" || match == "" || dirDst == "" {
 		err = r.PanicOnCritical("failed parsing file pattern", errors.New("invalid file pattern: "+fmt.Sprintf("%s:%s:%s", dirSrc, match, dirDst)))
@@ -95,6 +104,9 @@ func (r *actionRender) addTask3(tasks map[[2]string]struct{}, dirSrc, match, dir
 	}
 
 	for _, name := range names {
+		if !r.regularFile(name) {
+			continue
+		}
 		var relPath string
 		if relPath, err = filepath.Rel(dirSrc, name); err != nil {
 			err = r.PanicOnCritical("failed getting relative path", err)
@@ -152,6 +164,9 @@ func (r *actionRender) addTask1(tasks map[[2]string]struct{}, filePattern string
 	}
 
 	for _, name := range names {
+		if !r.regularFile(name) {
+			continue
+		}
 		tasks[[2]string{name, name}] = struct{}{}
 	}
 	return
@@ -172,6 +187,9 @@ func (r *actionRender) Do(ctx context.Context) (err error) {
 	tasks := map[[2]string]struct{}{}
 
 	for _, filePattern := range r.Unit.Files {
+		if ctx.Err() != nil {
+			return nil
+		}
 
 		segments := strings.Split(filePattern, ":")
 
@@ -206,6 +224,9 @@ func (r *actionRender) Do(ctx context.Context) (err error) {
 	}
 
 	for task := range tasks {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err = r.doFile(ctx, task[0], task[1], env); err != nil {
 			err = r.PanicOnCritical("failed rendering", err)
 			continue

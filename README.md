@@ -1,8 +1,8 @@
 # minit
 
-![MIT License](https://img.shields.io/github/license/yankeguo/minit)
-[![release](https://github.com/yankeguo/minit/actions/workflows/release.yml/badge.svg)](https://github.com/yankeguo/minit/actions/workflows/release.yml)
-[![Dockerhub](https://img.shields.io/docker/pulls/yankeguo/minit)](https://hub.docker.com/r/yankeguo/minit)
+![MIT License](https://img.shields.io/github/license/iuxt/minit)
+[![release](https://github.com/iuxt/minit/actions/workflows/release.yml/badge.svg)](https://github.com/iuxt/minit/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/iuxt/minit)](https://github.com/iuxt/minit/releases/latest)
 
 The missing `init` daemon for container
 
@@ -10,27 +10,50 @@ The missing `init` daemon for container
 
 ## 1. Installation
 
-You can install `minit` to your own container image by a multi-stage `Dockerfile`
+### Run a web server with minit
+
+Use Docker with BuildKit, curl and jq. Start in an empty directory. The example downloads a Linux binary for amd64 or arm64 and needs no local Go installation.
+
+**1. Get the latest [release](https://github.com/iuxt/minit/releases/latest) tag.** Keep the leading `v`. To repeat a build later, save this tag and reuse it.
+
+```sh
+MINIT_TAG="$(curl -fsSL https://api.github.com/repos/iuxt/minit/releases/latest | jq -er '.tag_name')"
+echo "$MINIT_TAG"
+```
+
+**2. Save this as `Dockerfile`.** Docker sets `TARGETARCH` for the target platform. `ADD --chmod=0755` installs the executable. Docker starts minit as PID 1 and passes the foreground HTTP server command to it.
 
 ```dockerfile
-FROM yankeguo/minit:VERSION AS minit
-# Or using Github Packages
-# FROM ghcr.io/yankeguo/minit:VERSION AS minit
-
-# Your own build stage
-FROM ubuntu:22.04
-
-# ...
-
-# Copy minit binary
-COPY --from=minit /minit /minit
-
-# Set ENTRYPOINT to minit
+FROM busybox:1.37
+ARG TARGETARCH
+ARG MINIT_TAG
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/download/${MINIT_TAG}/minit-linux-${TARGETARCH} /minit
+RUN mkdir -p /www && echo "hello from minit" > /www/index.html
 ENTRYPOINT ["/minit"]
-
-# Add a unit file to /etc/minit.d
-ADD my-service.yml /etc/minit.d/my-service.yml
+CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
 ```
+
+**3. Build, run and verify.** Use the same shell. The logs show the minit version and the HTTP request returns `hello from minit`. The last command stops the container.
+
+```sh
+docker build --build-arg MINIT_TAG="${MINIT_TAG:?Set MINIT_TAG first}" -t minit-demo .
+docker run -d --rm --name minit-demo -p 127.0.0.1:8080:8080 minit-demo
+docker logs minit-demo
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/
+docker stop minit-demo
+```
+
+Replace `CMD` with your own foreground command. To run multiple services, copy YAML files into `/etc/minit.d/` and omit `CMD` if the files define all services. Each release includes `SHA256SUMS` for both binaries.
+
+### Building from source
+
+Run `./scripts/build.py` with Python 3 and Go 1.24 or newer to build `./minit` with CGO disabled. Use `-o` to choose an output path. Docker uses the same script.
+
+The root `VERSION` file is the sole version source. Each component of `major.minor.patch` must be between 0 and 65534. Run `./scripts/version.py` with `get`, `check`, `bump-patch`, `bump-minor` or `bump-major`. After editing `VERSION` manually, run `./scripts/version.py sync` to update `AppVersion` in `main.go`. Builds check consistency unless you pass `--no-check`.
+
+### Publishing a release
+
+Run `./scripts/version.py bump-patch` (or `bump-minor` or `bump-major`) and commit `VERSION` and `main.go` together. When the change reaches `main`, GitHub Actions runs the tests, builds both Linux binaries and publishes them with `SHA256SUMS` under `v<VERSION>` for that commit. No manual tag is needed. Pull requests do not publish releases.
 
 ## 2. Unit Loading
 
@@ -40,7 +63,7 @@ Add Unit `YAML` files to `/etc/minit.d`
 
 Override default directory by environment variable `MINIT_UNIT_DIR`, multiple directories are supported by separating with `:`
 
-Use `---` to separate multiple units in single `YAML` file
+Unit files must be regular files or symlinks to regular files. Use `---` to separate units in a YAML file. Empty documents are skipped. Unknown fields and nonempty documents without `kind` cause startup to fail. The default directory is optional. Explicitly configured directories must exist and be readable.
 
 ### 2.2 From Environment Variable
 
@@ -56,21 +79,10 @@ ENV MINIT_UNIT_MAIN_GROUP="super-main"
 ENV MINIT_UNIT_MAIN_KIND="cron"
 ENV MINIT_UNIT_MAIN_IMMEDIATE=true
 ENV MINIT_UNIT_MAIN_CRON="* * * * *"
-ENV MINIT_UNIT_MAIN_CHARSET=gbk18030
+ENV MINIT_UNIT_MAIN_CHARSET=gb18030
 ```
 
-#### DEPRECATED: `MINIT_MAIN`
-
-```dockerfile
-ENV MINIT_MAIN="redis-server /etc/redis.conf"
-ENV MINIT_MAIN_DIR="/work"
-ENV MINIT_MAIN_NAME="main-program"
-ENV MINIT_MAIN_GROUP="super-main"
-ENV MINIT_MAIN_KIND="cron"
-ENV MINIT_MAIN_IMMEDIATE=true
-ENV MINIT_MAIN_CRON="* * * * *"
-ENV MINIT_MAIN_CHARSET=gbk18030
-```
+With `MINIT_UNIT_MAIN_SHELL=/bin/sh`, the entire `MINIT_UNIT_MAIN_COMMAND` value is passed to the shell as a script. Without a shell, minit splits it into arguments. Invalid boolean and numeric settings fail validation.
 
 ### 2.3 From Command Arguments
 
@@ -80,6 +92,8 @@ ENV MINIT_MAIN_CHARSET=gbk18030
 ENTRYPOINT ["/minit"]
 CMD ["redis-server", "/etc/redis.conf"]
 ```
+
+Use `/minit --once -- command args...` to run a one-shot command. After the command name, minit preserves `--` as a command argument.
 
 ### 2.4 Unit Order
 
@@ -99,7 +113,7 @@ For `render` and `once` units, `minit` will load them in a specific order
 **Order in Same Type**
 
 - Order in files
-- Order in environment variables
+- Environment units sorted by identifier
 
 **Override**
 
@@ -115,9 +129,9 @@ Set field `order` to override default order.
 
 ### 3.1 Type: `render`
 
-`render` units execute at the very first stage. It renders template files.
+`render` units execute at the very first stage. It renders template files. Directory and glob rules process regular files and skip directories.
 
-See [pkg/mtmpl/funcs.go](pkg/mtmpl/funcs.go) for available functions.
+See [internal/mtmpl/funcs.go](internal/mtmpl/funcs.go) for available functions.
 
 **Example:**
 
@@ -164,7 +178,7 @@ command:
 
 By default, `once` units will block other `minit` units until finished.
 
-Set `blocking: false` to run `once` units in background.
+Set `blocking: false` to overlap a one-shot command with later units. Critical failures still stop minit, and quick exit waits for background commands.
 
 **Critical**
 
@@ -210,7 +224,7 @@ cron: $MY_SCHEDULE
 
 ### 4.1 Replicas
 
-If `count` field is set, `minit` will replicate this unit with sequence number suffixed
+Set `count` to a value from 1 to 65535. With more than one replica, minit appends a sequence number to each name. A collision with another unit name stops startup.
 
 **Example:**
 
@@ -245,7 +259,9 @@ command:
 
 By default `minit` only streams console logs of every command unit into it's own stdout/stderr.
 
-Set `MINIT_LOG_DIR` to enable file logging, for example: `MINIT_LOG_DIR=/var/log/minit`
+Set `MINIT_LOG_DIR=/var/log/minit` to enable file logging. Each stream keeps the five most recent archives, with `.1.log` the newest. If minit cannot create the directory, startup fails. A file write error does not disable console output.
+
+Before the first rotation, minit sorts old archives by modification time, keeping the existing order for equal timestamps. If a write stalls for 500 ms, minit buffers up to 256 KiB of subsequent output per destination and resumes writing when it recovers. Excess output and data still pending at process exit may be lost.
 
 **Console Encoding**
 
@@ -279,7 +295,7 @@ command:
 
 ### 4.4 Render Environment Variables
 
-Any environment with prefix `MINIT_ENV_` will be rendered before passing to command.
+Variables prefixed with `MINIT_ENV_` are rendered before launching the command. Static references such as `.Env.KEY`, `$.Env.KEY` and `index .Env "KEY"` are resolved in dependency order. A self-reference reads the inherited value or an empty string if unset. For example, `MINIT_ENV_X={{or .Env.X "fallback"}}` supplies a default. Cycles between variables are rejected. Dynamic keys do not establish dependencies.
 
 **Example:**
 
@@ -295,7 +311,7 @@ command:
 
 ### 4.5 Using `shell` in command units
 
-By default, `command` field will be passed to `exec` syscall, `minit` won't modify ti, except simple environment variable substitution.
+By default minit expands environment variables in each argument and runs the command directly. Executables and shell interpreters are resolved using the unit’s merged `PATH`. Use absolute search directories.
 
 If `shell` field is set, `command` field will act as a simple script file.
 
@@ -353,23 +369,14 @@ If `critical` field is set to `true`, `minit` will stop if this unit failed.
 
 By specifying the `success_codes` field for `once`, `daemon` and `cron` units, `minit` will interpret exit codes within the provided list as indicative of success.
 
-Example:
+An explicit list replaces the default `[0]`. Use codes from 0 to 255, or `-1` for signal termination. This check accepts both a match and no match, while treating a read error as critical.
 
 ```yaml
 kind: once
-name: once-demo-critical
+name: check-features
 critical: true
-command:
-  - false
----
-kind: once
-name: once-demo-critical
-critical: true
-success_codes:
-  - 0
-  - 1
-command:
-  - false
+success_codes: [0, 1]
+command: ["grep", "^feature=", "/etc/app.conf"]
 ```
 
 ## 5. Extra Features
@@ -384,8 +391,9 @@ This is the responsibility of `PID 1`
 
 By default, `minit` will keep running even without `daemon` or `cron` units defined.
 
-If you want to use `minit` in `initContainers` or outside of container, you can set envrionment
-variable `MINIT_QUIT_EXIT=true` to let `minit` exit as soon as possible
+Set `MINIT_QUICK_EXIT=true` to exit after initialization, including background `once` jobs, when no daemon or cron units remain.
+
+minit listens for SIGINT and SIGTERM before initialization. An interruption before initialization completes, including any background `once` jobs, returns exit code 1. On shutdown it stops launching commands and immediately forwards the signal to managed Linux process groups, including groups whose leader has exited. A critical failure triggers SIGTERM. After three seconds minit sends SIGKILL to remaining groups and allows up to three more seconds for cleanup.
 
 ### 5.3 Resource limits (ulimit)
 
@@ -459,7 +467,7 @@ Environment Variables:
 
 - `MINIT_WEBDAV_ROOT`, path to serve, `/srv` for example
 - `MINIT_WEBDAV_PORT`, port of WebDAV server, default to `7486`
-- `MINIT_WEBDAV_USERNAME` and `MINIT_WEBDAV_PASSWORD`, optional basic auth for WebDAV server
+- `MINIT_WEBDAV_USERNAME` and `MINIT_WEBDAV_PASSWORD`, set both to enable HTTP Basic authentication or leave both empty for anonymous access. Supplying only one stops startup
 
 ### 5.7 Banner file
 

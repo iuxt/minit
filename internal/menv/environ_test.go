@@ -7,6 +7,7 @@ import (
 )
 
 func TestEnviron(t *testing.T) {
+	t.Setenv("TEST_MINIT_ENVIRON", "a=b")
 	m := Environ()
-	require.NotEmpty(t, m["SHELL"])
+	require.Equal(t, "a=b", m["TEST_MINIT_ENVIRON"])
 }

@@ -5,8 +5,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -14,16 +14,26 @@ import (
 // LoadFile loads units from a file
 func LoadFile(filename string) (units []Unit, err error) {
 	var f *os.File
-	if f, err = os.Open(filename); err != nil {
+	// Open non-blocking so even a FIFO substituted during lookup cannot
+	// stall initialization. Stat the actual descriptor, following symlinks.
+	if f, err = os.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0); err != nil {
 		err = fmt.Errorf("failed to open unit file %s: %w", filename, err)
 		return
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat unit file %s: %w", filename, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("unit file %s is not a regular file", filename)
+	}
 
 	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
 	docNum := 0
 	for {
-		var unit Unit
+		unit := &Unit{Count: 1}
 		docNum++
 		if err = dec.Decode(&unit); err != nil {
 			if err == io.EOF {
@@ -35,34 +45,44 @@ func LoadFile(filename string) (units []Unit, err error) {
 			return
 		}
 
-		if unit.Kind == "" {
-			// Skip empty documents
+		if unit == nil {
 			continue
 		}
-
-		units = append(units, unit)
+		if unit.Kind == "" {
+			return nil, fmt.Errorf("%s (document %d): missing kind", filename, docNum)
+		}
+		if unit.Count < 1 || unit.Count > maxReplicas {
+			return nil, fmt.Errorf("%s (document %d): count must be between 1 and %d", filename, docNum, maxReplicas)
+		}
+		for _, code := range unit.SuccessCodes {
+			if code < -1 || code > 255 {
+				return nil, fmt.Errorf("%s (document %d): invalid success_codes entry %d", filename, docNum, code)
+			}
+		}
+		units = append(units, *unit)
 	}
 }
 
-// LoadDir loads units from a directory
-func LoadDir(dir string) (units []Unit, err error) {
-	for _, ext := range []string{"*.yml", "*.yaml"} {
-		var files []string
-		if files, err = filepath.Glob(filepath.Join(dir, ext)); err != nil {
-			err = fmt.Errorf("failed to glob directory %s with pattern %s: %w", dir, ext, err)
-			return
-		}
-		sort.Strings(files)
-		for _, file := range files {
-			var _units []Unit
-			if _units, err = LoadFile(file); err != nil {
-				// Error already has context from LoadFile, just return it
-				return
+// LoadDir reads sorted .yml entries before .yaml and reports directory errors.
+func LoadDir(dir string) ([]Unit, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read unit directory %q: %w", dir, err)
+	}
+	var units []Unit
+	for _, ext := range []string{".yml", ".yaml"} {
+		for _, entry := range entries {
+			if !strings.HasSuffix(entry.Name(), ext) {
+				continue
 			}
-			units = append(units, _units...)
+			found, err := LoadFile(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				return nil, err
+			}
+			units = append(units, found...)
 		}
 	}
-	return
+	return units, nil
 }
 
 const (
@@ -79,10 +99,6 @@ outerLoop:
 		}
 
 		if dir == unitDirNone {
-			continue
-		}
-
-		if err := os.MkdirAll(dir, 0755); err != nil {
 			continue
 		}
 

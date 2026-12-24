@@ -5,30 +5,29 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/yankeguo/minit/internal/mlog"
 	"golang.org/x/net/webdav"
 )
 
-func init() {
-	Register(50, setupWebDAV)
-}
-
-func setupWebDAV(logger mlog.ProcLogger) (err error) {
+func webDAVServer(logger mlog.ProcLogger) (*http.Server, error) {
+	envUsername := strings.TrimSpace(os.Getenv("MINIT_WEBDAV_USERNAME"))
+	envPassword := strings.TrimSpace(os.Getenv("MINIT_WEBDAV_PASSWORD"))
 	envRoot := strings.TrimSpace(os.Getenv("MINIT_WEBDAV_ROOT"))
 	if envRoot == "" {
-		return
+		return nil, nil
 	}
-	if err = os.MkdirAll(envRoot, 0755); err != nil {
-		err = fmt.Errorf("failed initializing WebDAV root %s: %s", envRoot, err.Error())
-		return
+	if (envUsername == "") != (envPassword == "") {
+		return nil, fmt.Errorf("MINIT_WEBDAV_USERNAME and MINIT_WEBDAV_PASSWORD must both be set or both be empty")
+	}
+	if err := os.MkdirAll(envRoot, 0755); err != nil {
+		return nil, fmt.Errorf("initialize WebDAV root %q: %w", envRoot, err)
 	}
 	envPort := strings.TrimSpace(os.Getenv("MINIT_WEBDAV_PORT"))
 	if envPort == "" {
 		envPort = "7486"
 	}
-	logger.Printf("WebDAV started: root=%s, port=%s", envRoot, envPort)
+
 	h := &webdav.Handler{
 		FileSystem: webdav.Dir(envRoot),
 		LockSystem: webdav.NewMemLS(),
@@ -40,14 +39,12 @@ func setupWebDAV(logger mlog.ProcLogger) (err error) {
 			}
 		},
 	}
-	envUsername := strings.TrimSpace(os.Getenv("MINIT_WEBDAV_USERNAME"))
-	envPassword := strings.TrimSpace(os.Getenv("MINIT_WEBDAV_PASSWORD"))
 	s := &http.Server{
 		Addr: ":" + envPort,
 		Handler: http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			if envUsername != "" && envPassword != "" {
 				if username, password, ok := req.BasicAuth(); !ok || username != envUsername || password != envPassword {
-					rw.Header().Add("WWW-Authenticate", `Basic realm=Minit WebDAV`)
+					rw.Header().Add("WWW-Authenticate", `Basic realm="Minit WebDAV"`)
 					rw.WriteHeader(http.StatusUnauthorized)
 					return
 				}
@@ -55,23 +52,5 @@ func setupWebDAV(logger mlog.ProcLogger) (err error) {
 			h.ServeHTTP(rw, req)
 		}),
 	}
-	// Start WebDAV server in background goroutine with error handling
-	go func() {
-		// Only retry on unexpected errors, not on graceful shutdown
-		for {
-			err := s.ListenAndServe()
-			if err != nil && err != http.ErrServerClosed {
-				logger.Printf("WebDAV server error: %s", err.Error())
-				// Wait before retrying to avoid tight loop on persistent errors
-				time.Sleep(time.Second * 10)
-			} else {
-				// Server closed gracefully or shutting down
-				if err == http.ErrServerClosed {
-					logger.Printf("WebDAV server shut down")
-				}
-				return
-			}
-		}
-	}()
-	return
+	return s, nil
 }

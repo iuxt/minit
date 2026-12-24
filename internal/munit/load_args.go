@@ -20,6 +20,9 @@ func LoadArgs(args []string) (unit Unit, ok bool, err error) {
 
 	// extract arguments after '--' if existed
 	for i, item := range args {
+		if !strings.HasPrefix(item, "-") {
+			break
+		}
 		if item == "--" {
 			opts = args[0:i]
 			args = args[i+1:]
@@ -39,7 +42,7 @@ func LoadArgs(args []string) (unit Unit, ok bool, err error) {
 
 	// opts decoding
 	for _, opt := range opts {
-		if strings.HasSuffix(opt, "-"+KindOnce) {
+		if opt == "--once" || opt == "-once" {
 			unit.Kind = KindOnce
 		}
 	}

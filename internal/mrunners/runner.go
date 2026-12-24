@@ -13,8 +13,9 @@ type RunnerAction interface {
 
 // Runner is the struct of runner
 type Runner struct {
-	Long   bool
-	Action RunnerAction
+	Long       bool
+	Background bool // once that may overlap later initialization
+	Action     RunnerAction
 }
 
 var (

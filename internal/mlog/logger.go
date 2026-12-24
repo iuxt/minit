@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"sync"
 
 	"github.com/yankeguo/minit/internal/merrs"
 )
@@ -18,6 +20,7 @@ type ProcLoggerOptions struct {
 }
 
 type ProcLogger interface {
+	io.Closer
 	Print(items ...interface{})
 	Printf(layout string, items ...interface{})
 	Error(items ...interface{})
@@ -31,6 +34,18 @@ type procLogger struct {
 	err Output
 }
 
+// Console streams are borrowed and may refer to the same writer.
+type consoleWriter struct {
+	mu  *sync.Mutex
+	dst io.Writer
+}
+
+func (w consoleWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.dst.Write(p)
+}
+
 func NewProcLogger(opts ProcLoggerOptions) (pl ProcLogger, err error) {
 	if opts.ConsoleOut == nil {
 		opts.ConsoleOut = os.Stdout
@@ -39,6 +54,12 @@ func NewProcLogger(opts ProcLoggerOptions) (pl ProcLogger, err error) {
 		opts.ConsoleErr = os.Stderr
 	}
 
+	outMu, errMu := new(sync.Mutex), new(sync.Mutex)
+	if !reflect.ValueOf(opts.ConsoleOut).Comparable() || opts.ConsoleOut == opts.ConsoleErr {
+		errMu = outMu
+	}
+	opts.ConsoleOut = &sink{dst: consoleWriter{outMu, opts.ConsoleOut}}
+	opts.ConsoleErr = &sink{dst: consoleWriter{errMu, opts.ConsoleErr}}
 	if opts.FileOptions == nil {
 		pl = &procLogger{
 			out: NewWriterOutput(opts.ConsoleOut, []byte(opts.ConsolePrefix), nil),
@@ -47,40 +68,42 @@ func NewProcLogger(opts ProcLoggerOptions) (pl ProcLogger, err error) {
 		return
 	}
 
-	if opts.FileOptions.MaxFileSize == 0 {
-		opts.FileOptions.MaxFileSize = 128 * 1024 * 1024
+	fileOpts := *opts.FileOptions
+	if fileOpts.MaxFileSize == 0 {
+		fileOpts.MaxFileSize = 128 * 1024 * 1024
 	}
-	if opts.FileOptions.MaxFileCount == 0 {
-		opts.FileOptions.MaxFileCount = 5
+	if fileOpts.MaxFileCount == 0 {
+		fileOpts.MaxFileCount = 5
 	}
 
 	var fileOut io.WriteCloser
 	if fileOut, err = NewRotatingFile(RotatingFileOptions{
-		Dir:          opts.FileOptions.Dir,
-		Filename:     opts.FileOptions.Filename + ".out",
-		MaxFileSize:  opts.FileOptions.MaxFileSize,
-		MaxFileCount: opts.FileOptions.MaxFileCount,
+		Dir:          fileOpts.Dir,
+		Filename:     fileOpts.Filename + ".out",
+		MaxFileSize:  fileOpts.MaxFileSize,
+		MaxFileCount: fileOpts.MaxFileCount,
 	}); err != nil {
 		return
 	}
 
 	var fileErr io.WriteCloser
 	if fileErr, err = NewRotatingFile(RotatingFileOptions{
-		Dir:          opts.FileOptions.Dir,
-		Filename:     opts.FileOptions.Filename + ".err",
-		MaxFileSize:  opts.FileOptions.MaxFileSize,
-		MaxFileCount: opts.FileOptions.MaxFileCount,
+		Dir:          fileOpts.Dir,
+		Filename:     fileOpts.Filename + ".err",
+		MaxFileSize:  fileOpts.MaxFileSize,
+		MaxFileCount: fileOpts.MaxFileCount,
 	}); err != nil {
+		_ = fileOut.Close()
 		return
 	}
 
 	pl = &procLogger{
 		out: MultiOutput(
-			NewWriterOutput(fileOut, []byte(opts.FilePrefix), nil),
+			NewWriterOutput(&sink{dst: fileOut}, []byte(opts.FilePrefix), nil),
 			NewWriterOutput(opts.ConsoleOut, []byte(opts.ConsolePrefix), nil),
 		),
 		err: MultiOutput(
-			NewWriterOutput(fileErr, []byte(opts.FilePrefix), nil),
+			NewWriterOutput(&sink{dst: fileErr}, []byte(opts.FilePrefix), nil),
 			NewWriterOutput(opts.ConsoleErr, []byte(opts.ConsolePrefix), nil),
 		),
 	}
@@ -94,20 +117,34 @@ func (pl *procLogger) Close() error {
 	return eg.Unwrap()
 }
 
+var diagnostics = &sink{dst: os.Stderr}
+
+// Diagnosticf also bounds writes made outside a unit logger, including
+// the final error reported while exiting.
+func Diagnosticf(format string, args ...any) {
+	fmt.Fprintf(diagnostics, "minit: "+format+"\n", args...)
+}
+
+func (pl *procLogger) write(out Output, p []byte) {
+	if _, err := out.Write(p); err != nil {
+		Diagnosticf("log write failed: %v", err)
+	}
+}
+
 func (pl *procLogger) Print(items ...interface{}) {
-	_, _ = pl.out.Write(append([]byte(fmt.Sprint(items...)), '\n'))
+	pl.write(pl.out, append([]byte(fmt.Sprint(items...)), '\n'))
 }
 
 func (pl *procLogger) Error(items ...interface{}) {
-	_, _ = pl.err.Write(append([]byte(fmt.Sprint(items...)), '\n'))
+	pl.write(pl.err, append([]byte(fmt.Sprint(items...)), '\n'))
 }
 
 func (pl *procLogger) Printf(pattern string, items ...interface{}) {
-	_, _ = pl.out.Write(append([]byte(fmt.Sprintf(pattern, items...)), '\n'))
+	pl.write(pl.out, append([]byte(fmt.Sprintf(pattern, items...)), '\n'))
 }
 
 func (pl *procLogger) Errorf(pattern string, items ...interface{}) {
-	_, _ = pl.err.Write(append([]byte(fmt.Sprintf(pattern, items...)), '\n'))
+	pl.write(pl.err, append([]byte(fmt.Sprintf(pattern, items...)), '\n'))
 }
 
 func (pl *procLogger) Out() Output {
@@ -126,11 +163,12 @@ func CreateSimpleLogger(dir string, name string, pfx string) (ProcLogger, error)
 	var fo *RotatingFileOptions
 
 	if dir != "" && dir != dirNone {
-		if err := os.MkdirAll(dir, 0755); err == nil {
-			fo = &RotatingFileOptions{
-				Dir:      dir,
-				Filename: name,
-			}
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("create log directory %q: %w", dir, err)
+		}
+		fo = &RotatingFileOptions{
+			Dir:      dir,
+			Filename: name,
 		}
 	}
 

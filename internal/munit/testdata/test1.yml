@@ -1,7 +1,7 @@
 name: task-1
 kind: once
 group: group-echo
-block: false
+blocking: false
 command:
   - echo
   - once

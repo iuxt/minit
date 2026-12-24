@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/yankeguo/minit/internal/mexec"
@@ -99,9 +98,8 @@ func TestRunnerOnceCriticalNonBlocking(t *testing.T) {
 		},
 	}
 
-	start := time.Now()
-
-	err := r.Do(context.Background())
+	runner, err := Create(r.RunnerOptions)
 	require.NoError(t, err)
-	require.True(t, time.Since(start) < time.Millisecond*100)
+	require.True(t, runner.Background)
+	require.Error(t, runner.Action.Do(context.Background()))
 }

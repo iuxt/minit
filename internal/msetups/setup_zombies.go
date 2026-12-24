@@ -4,41 +4,43 @@ package msetups
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/yankeguo/minit/internal/mexec"
 	"github.com/yankeguo/minit/internal/mlog"
 )
 
-func init() {
-	Register(60, setupZombies)
-}
-
-func setupZombies(log mlog.ProcLogger) (err error) {
+func startZombieCleaner(ctx context.Context, wg *sync.WaitGroup, log mlog.ProcLogger, manager *mexec.ProcessManager) {
 	if os.Getpid() != 1 {
-		log.Print("minit is not running as PID 1, skipping cleaning up zombies")
 		return
 	}
-
-	go runZombieCleaner(log)
-
-	return
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runZombieCleaner(ctx, log, manager)
+	}()
 }
 
-func runZombieCleaner(log mlog.ProcLogger) {
+func runZombieCleaner(ctx context.Context, log mlog.ProcLogger, manager *mexec.ProcessManager) {
 	chSig := make(chan os.Signal, 10)
 	signal.Notify(chSig, syscall.SIGCHLD)
+	defer signal.Stop(chSig)
 
 	tk := time.NewTicker(time.Second * 30)
-
+	defer tk.Stop()
 	var chT <-chan time.Time
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-chSig:
 			if chT == nil {
 				chT = time.After(time.Second * 3)
@@ -49,12 +51,12 @@ func runZombieCleaner(log mlog.ProcLogger) {
 			}
 		case <-chT:
 			chT = nil
-			cleanZombieProcesses(log)
+			cleanZombieProcesses(log, manager)
 		}
 	}
 }
 
-func cleanZombieProcesses(log mlog.ProcLogger) {
+func cleanZombieProcesses(log mlog.ProcLogger, manager *mexec.ProcessManager) {
 	var (
 		err  error
 		pIDs []int
@@ -65,7 +67,11 @@ func cleanZombieProcesses(log mlog.ProcLogger) {
 	}
 
 	for _, pID := range pIDs {
-		go waitZombieProcess(log, pID)
+		if reaped, err := manager.ReapOrphan(pID); err != nil {
+			log.Errorf("wait for orphan %d: %v", pID, err)
+		} else if reaped {
+			log.Printf("zombie cleaned %d", pID)
+		}
 	}
 }
 
@@ -122,19 +128,4 @@ func checkProcStatIsZombie(buf []byte) bool {
 		return false
 	}
 	return buf[0] == 'Z'
-}
-
-func waitZombieProcess(log mlog.ProcLogger, pID int) {
-	var err error
-	var ws syscall.WaitStatus
-	for {
-		_, err = syscall.Wait4(pID, &ws, 0, nil)
-		for syscall.EINTR == err {
-			_, err = syscall.Wait4(pID, &ws, 0, nil)
-		}
-		if syscall.ECHILD == err {
-			break
-		}
-	}
-	log.Printf("zombie cleaned %d", pID)
 }

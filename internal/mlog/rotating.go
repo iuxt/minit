@@ -1,53 +1,47 @@
 package mlog
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
+	"sort"
 	"sync"
-	"sync/atomic"
 )
 
-// rotatingFile implements io.WriteCloser with thread-safe log rotation
-// Concurrency strategy:
-// - size is managed via atomic operations for lock-free reads
-// - lock protects fd and file operations during rotation
-// - Write() uses atomic.AddInt64 to track size without holding the lock
-// - reallocate() uses double-checked locking pattern to minimize contention
 type rotatingFile struct {
 	opts RotatingFileOptions
-
-	fd   *os.File    // Protected by lock during rotation
-	size int64       // Atomically updated, lock-free reads
-	lock sync.Locker // Protects fd and file operations
+	// The descriptor and its size belong to one generation. Never swap them
+	// between a write and its accounting, or while another writer is active.
+	mu      sync.Mutex
+	fd      *os.File
+	size    int64
+	next    int64
+	closed  bool
+	ordered bool
 }
 
-// RotatingFileOptions options for creating a RotatingFile
+// RotatingFileOptions controls the active file and its numbered archives.
 type RotatingFileOptions struct {
-	// Dir directory
-	Dir string
-	// Filename filename prefix
-	Filename string
-	// MaxFileSize max size of a single file, default to 128mb
-	MaxFileSize int64
-	// MaxFileCount max count of rotated files
-	MaxFileCount int64
+	Dir          string
+	Filename     string
+	MaxFileSize  int64
+	MaxFileCount int64 // zero keeps all archives
 }
 
-// NewRotatingFile create a new io.WriteCloser as a rotating log file
-func NewRotatingFile(opts RotatingFileOptions) (w io.WriteCloser, err error) {
+func NewRotatingFile(opts RotatingFileOptions) (io.WriteCloser, error) {
 	if opts.MaxFileSize == 0 {
-		opts.MaxFileSize = 128 * 1000 * 1000
+		opts.MaxFileSize = 128 * 1024 * 1024
 	}
-	rf := &rotatingFile{opts: opts, lock: &sync.Mutex{}}
-	if err = rf.open(); err != nil {
-		return
+	if opts.MaxFileSize < 0 || opts.MaxFileCount < 0 {
+		return nil, errors.New("invalid log rotation limits")
 	}
-	w = rf
-	return
+	rf := &rotatingFile{opts: opts, next: 1}
+	if err := rf.open(); err != nil {
+		return nil, err
+	}
+	return rf, nil
 }
 
 func (rf *rotatingFile) currentPath() string {
@@ -58,129 +52,130 @@ func (rf *rotatingFile) rotatedPath(id int64) string {
 	return filepath.Join(rf.opts.Dir, fmt.Sprintf("%s.%d.log", rf.opts.Filename, id))
 }
 
-func (rf *rotatingFile) nextRotatedID() (id int64, err error) {
-	var entries []os.DirEntry
-	if entries, err = os.ReadDir(rf.opts.Dir); err != nil {
-		return
+func (rf *rotatingFile) open() error {
+	fd, err := os.OpenFile(rf.currentPath(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+	if err != nil {
+		return err
 	}
-
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, rf.opts.Filename+".") &&
-			strings.HasSuffix(name, ".log") {
-			eIDStr := strings.TrimSuffix(strings.TrimPrefix(name, rf.opts.Filename+"."), ".log")
-			eID, _ := strconv.ParseInt(eIDStr, 10, 64)
-			if eID > id {
-				id = eID
-			}
-		}
-	}
-
-	id += 1
-
-	// if id exceeded MaxFileCount, back to 1
-	if rf.opts.MaxFileCount > 0 && id > rf.opts.MaxFileCount {
-		id = 1
-	}
-	return
-}
-
-func (rf *rotatingFile) open() (err error) {
-	var fd *os.File
-	if fd, err = os.OpenFile(
-		rf.currentPath(),
-		os.O_WRONLY|os.O_CREATE|os.O_APPEND,
-		0644,
-	); err != nil {
-		return
-	}
-
-	var info os.FileInfo
-	if info, err = fd.Stat(); err != nil {
-		// Ensure fd is closed on error to prevent leak
+	info, err := fd.Stat()
+	if err != nil {
 		_ = fd.Close()
-		return
+		return err
 	}
-
-	// Store reference to existing fd before replacing
-	existed := rf.fd
-
-	// Update file descriptor and size atomically
-	rf.fd = fd
-	rf.size = info.Size()
-
-	// Close previous fd if it exists
-	if existed != nil {
-		_ = existed.Close()
-	}
-
-	return
-}
-
-func (rf *rotatingFile) reallocate() (err error) {
-	rf.lock.Lock()
-	defer rf.lock.Unlock()
-
-	// Recheck size, in case of race condition from concurrent writes
-	if atomic.LoadInt64(&rf.size) <= rf.opts.MaxFileSize {
-		return
-	}
-
-	// Find next rotated id
-	var id int64
-	if id, err = rf.nextRotatedID(); err != nil {
-		return
-	}
-
-	// Try remove existing rotated file, in case id looped due to maxCount
-	_ = os.Remove(rf.rotatedPath(id))
-
-	// Rename current file to rotated path
-	// If this fails, the current fd is still valid
-	if err = os.Rename(rf.currentPath(), rf.rotatedPath(id)); err != nil {
-		return
-	}
-
-	// Open new current file, which will close the existing fd
-	// If this fails after rename, we've lost the old file handle but
-	// the data is preserved in the rotated file
-	if err = rf.open(); err != nil {
-		return
-	}
-
+	rf.fd, rf.size = fd, info.Size()
 	return nil
 }
 
-func (rf *rotatingFile) Write(p []byte) (n int, err error) {
-	// Defensive check: ensure fd is not nil before writing
-	if rf.fd == nil {
-		err = fmt.Errorf("rotating file: file descriptor is nil")
-		return
+// Older versions filled slots in ascending order, then reused slot 1.
+// Normalize once before the first bounded rotation. Stable ties preserve
+// current numbering on filesystems with coarse timestamps.
+func (rf *rotatingFile) orderArchives() error {
+	var archives []os.FileInfo
+	var paths []string
+	for i := int64(1); i <= rf.opts.MaxFileCount; i++ {
+		path := rf.rotatedPath(i)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid log archive %s", path)
+		}
+		archives = append(archives, info)
+		paths = append(paths, path)
 	}
-
-	if n, err = rf.fd.Write(p); err != nil {
-		return
+	newer := func(i, j int) bool { return archives[i].ModTime().After(archives[j].ModTime()) }
+	if sort.SliceIsSorted(archives, newer) {
+		return nil
 	}
-
-	// Reallocate if size exceeded after this write
-	if atomic.AddInt64(&rf.size, int64(n)) > rf.opts.MaxFileSize {
-		// Attempt reallocation; if it fails, log the error but don't
-		// corrupt the write count already returned to caller
-		if err = rf.reallocate(); err != nil {
-			return
+	sort.SliceStable(archives, newer)
+	// Preserve every source before replacing any slot. A failed install
+	// leaves the remaining originals in the recovery directory.
+	dir, err := os.MkdirTemp(rf.opts.Dir, ".minit-archives-")
+	if err != nil {
+		return err
+	}
+	for _, info := range archives {
+		if err := os.Link(filepath.Join(rf.opts.Dir, info.Name()), filepath.Join(dir, info.Name())); err != nil {
+			return errors.Join(err, os.RemoveAll(dir))
 		}
 	}
-
-	return
+	for i, info := range archives {
+		if err := os.Rename(filepath.Join(dir, info.Name()), paths[i]); err != nil {
+			return fmt.Errorf("reorder archives (backup in %s): %w", dir, err)
+		}
+	}
+	return os.RemoveAll(dir)
 }
 
-func (rf *rotatingFile) Close() (err error) {
-	rf.lock.Lock()
-	defer rf.lock.Unlock()
-
-	if rf.fd != nil {
-		err = rf.fd.Close()
-		rf.fd = nil
+// rotate runs under mu. With bounded retention .1 is always the newest
+// archive, so restarting minit does not reset the retention order.
+func (rf *rotatingFile) rotate() error {
+	id := int64(1)
+	if limit := rf.opts.MaxFileCount; limit > 0 {
+		if !rf.ordered {
+			if err := rf.orderArchives(); err != nil {
+				return err
+			}
+			rf.ordered = true
+		}
+		for i := limit; i > 1; i-- {
+			if err := os.Rename(rf.rotatedPath(i-1), rf.rotatedPath(i)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	} else {
+		for {
+			_, err := os.Lstat(rf.rotatedPath(rf.next))
+			if os.IsNotExist(err) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			rf.next++
+		}
+		id = rf.next
 	}
-	return
+	if err := os.Rename(rf.currentPath(), rf.rotatedPath(id)); err != nil {
+		return err
+	}
+	// Leave fd nil on reopen failure so a subsequent write can retry.
+	old := rf.fd
+	rf.fd = nil
+	return errors.Join(old.Close(), rf.open())
+}
+
+func (rf *rotatingFile) Write(p []byte) (int, error) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rf.closed {
+		return 0, os.ErrClosed
+	}
+	if rf.fd == nil {
+		if err := rf.open(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := rf.fd.Write(p)
+	rf.size += int64(n)
+	if err == nil && rf.size > rf.opts.MaxFileSize {
+		err = rf.rotate()
+	}
+	return n, err
+}
+
+func (rf *rotatingFile) Close() error {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.closed = true
+	if rf.fd == nil {
+		return nil
+	}
+	err := rf.fd.Close()
+	rf.fd = nil
+	return err
 }

@@ -2,52 +2,43 @@ package mlog
 
 import (
 	"bufio"
+	"errors"
 	"io"
-	"sync"
-
-	"github.com/yankeguo/minit/internal/merrs"
 )
 
-// Output interface for single stream log output
+// Output accepts individual log lines and streams.
 type Output interface {
-	// WriteCloser is for single line writing
 	io.WriteCloser
-
-	// ReaderFrom is for streaming
 	io.ReaderFrom
 }
 
-// ProcOutput interface for process
 type ProcOutput interface {
-	// Out stdout
 	Out() Output
-	// Err stderr
 	Err() Output
 }
 
 type writerOutput struct {
-	pfx []byte
-	sfx []byte
-	w   io.Writer
+	pfx, sfx []byte
+	w        io.Writer
 }
 
-func (w *writerOutput) Write(p []byte) (n int, err error) {
-	if len(w.pfx) == 0 && len(w.sfx) == 0 {
-		n, err = w.w.Write(p)
-		return
-	}
-	if n, err = w.w.Write(
-		append(
-			append(w.pfx, p...),
-			w.sfx...,
-		),
-	); err != nil {
-		return
-	}
+func NewWriterOutput(w io.Writer, pfx, sfx []byte) Output {
+	return &writerOutput{w: w, pfx: pfx, sfx: sfx}
+}
 
-	n = len(p)
-
-	return
+func (w *writerOutput) Write(p []byte) (int, error) {
+	line := p
+	if len(w.pfx)+len(w.sfx) > 0 {
+		line = make([]byte, 0, len(w.pfx)+len(p)+len(w.sfx))
+		line = append(line, w.pfx...)
+		line = append(line, p...)
+		line = append(line, w.sfx...)
+	}
+	n, err := w.w.Write(line)
+	if n != len(line) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return min(len(p), max(0, n-len(w.pfx))), err
 }
 
 func (w *writerOutput) Close() error {
@@ -57,99 +48,55 @@ func (w *writerOutput) Close() error {
 	return nil
 }
 
-func (w *writerOutput) ReadFrom(r io.Reader) (n int64, err error) {
-	br := bufio.NewReader(r)
+func (w *writerOutput) ReadFrom(r io.Reader) (int64, error) { return readLines(w, r) }
+
+// Keep draining after a failed sink so it cannot block the child or starve
+// healthy destinations. Retain only the first write error for this stream.
+func readLines(dst io.Writer, src io.Reader) (int64, error) {
+	br := bufio.NewReader(src)
+	var total int64
+	var first error
 	for {
-		var line []byte
-		if line, err = br.ReadBytes('\n'); err == nil {
-			_, _ = w.Write(line)
-			n += int64(len(line))
-		} else {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			total += int64(len(line))
+			if line[len(line)-1] != '\n' {
+				line = append(line, '\n')
+			}
+			if _, e := dst.Write(line); first == nil {
+				first = e
+			}
+		}
+		if err != nil {
 			if err == io.EOF {
-				err = nil
+				return total, first
 			}
-			if len(line) != 0 {
-				_, _ = w.Write(append(line, '\n'))
-				n += int64(len(line))
-			}
-			break
+			return total, errors.Join(first, err)
 		}
 	}
-	return
 }
 
-// NewWriterOutput wrap a writer as a Output, with optional line Prefix and Suffix
-func NewWriterOutput(w io.Writer, pfx, sfx []byte) Output {
-	return &writerOutput{w: w, pfx: pfx, sfx: sfx}
-}
+type multiOutput struct{ outputs []Output }
 
-type multiOutput struct {
-	outputs []Output
-}
+func MultiOutput(outputs ...Output) Output { return &multiOutput{outputs: outputs} }
 
-// MultiOutput create a new Output for proc logging
-func MultiOutput(outputs ...Output) Output {
-	return &multiOutput{outputs: outputs}
-}
-
-func (pc *multiOutput) Close() error {
-	eg := merrs.NewErrorGroup()
-	for _, output := range pc.outputs {
-		eg.Add(output.Close())
+func (m *multiOutput) Close() error {
+	var result error
+	for _, out := range m.outputs {
+		result = errors.Join(result, out.Close())
 	}
-	return eg.Unwrap()
+	return result
 }
 
-// Write this method is used to write a single line of log
-func (pc *multiOutput) Write(buf []byte) (n int, err error) {
-	for _, output := range pc.outputs {
-		if n, err = output.Write(buf); err != nil {
-			return
-		}
+func (m *multiOutput) Write(p []byte) (int, error) {
+	var result error
+	n := len(p)
+	for _, out := range m.outputs {
+		written, err := out.Write(p)
+		n = min(n, written)
+		result = errors.Join(result, err)
 	}
-	n = len(buf)
-	return
+	return n, result
 }
 
-// ReadFrom implements ReaderFrom
-func (pc *multiOutput) ReadFrom(r io.Reader) (n int64, err error) {
-	eg := merrs.NewErrorGroup()
-	wg := &sync.WaitGroup{}
-
-	var (
-		cs []io.Closer
-		ws []io.Writer
-	)
-
-	for _, _out := range pc.outputs {
-		out := _out
-
-		childR, childW := io.Pipe()
-		cs, ws = append(cs, childW), append(ws, childW)
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := out.ReadFrom(childR)
-			if err == io.EOF {
-				err = nil
-			}
-			eg.Add(err)
-		}()
-	}
-
-	_, err = io.Copy(io.MultiWriter(ws...), r)
-	if err == io.EOF {
-		err = nil
-	}
-	for _, c := range cs {
-		_ = c.Close()
-	}
-
-	wg.Wait()
-
-	if err == nil {
-		err = eg.Unwrap()
-	}
-	return
-}
+func (m *multiOutput) ReadFrom(r io.Reader) (int64, error) { return readLines(m, r) }

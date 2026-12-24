@@ -60,3 +60,21 @@ func TestRunnerRender(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "FOO\n          BAR\nFOO", string(buf3))
 }
+
+func TestRenderGlobSkipsDirectories(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(src, "skip"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "conf"), []byte("{{.Env.TEST}}"), 0600))
+	logger, err := mlog.NewProcLogger(mlog.ProcLoggerOptions{})
+	require.NoError(t, err)
+	defer logger.Close()
+	r := actionRender{RunnerOptions{Logger: logger, Unit: munit.Unit{Kind: munit.KindRender, Critical: true, Files: []string{src + ":" + dst}, Env: map[string]string{"TEST": "hello"}}}}
+	require.NoError(t, r.Do(context.Background()))
+	data, err := os.ReadFile(filepath.Join(dst, "conf"))
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(data))
+	require.NoDirExists(t, filepath.Join(dst, "skip"))
+	r.Unit.Files = []string{filepath.Join(src, "*")}
+	require.NoError(t, r.Do(context.Background()))
+}

@@ -26,7 +26,8 @@ func TestLoad(t *testing.T) {
 	require.Equal(t, "@every 10s", units[0].Cron)
 
 	m = map[string]string{
-		"MINIT_MAIN":                 "legacy main",
+		"MINIT_MAIN":                 "legacy main", // ignored, even alongside a MAIN unit
+		"MINIT_UNIT_MAIN_COMMAND":    "server start",
 		"MINIT_UNIT_CACHE_COMMAND":   "redis-server",
 		"MINIT_UNIT_INITIAL_COMMAND": "touch /tmp/initial",
 		"MINIT_UNIT_INITIAL_NAME":    "job-initial",
@@ -88,7 +89,7 @@ func TestLoad(t *testing.T) {
 			Group:   "default",
 			Count:   1,
 			Env:     map[string]string{"MINIT_UNIT_NAME": "env-main", "MINIT_UNIT_SUB_ID": "1"},
-			Command: []string{"legacy", "main"},
+			Command: []string{"server", "start"},
 		},
 		{
 			Kind:    "once",
@@ -137,7 +138,7 @@ func TestDupOrMakeMap(t *testing.T) {
 
 func TestParseUnitDirPattern(t *testing.T) {
 	require.Equal(t, []string{"testdata/a", "testdata/b", "testdata/c"}, ParseUnitDirPattern("testdata/a:testdata/b:testdata/c"))
-	require.Equal(t, []string{"testdata/a", "testdata/b", "testdata/c"}, ParseUnitDirPattern("::none:  testdata/a:testdata/b  :testdata/c:/sys/not-possible"))
+	require.Equal(t, []string{"testdata/a", "testdata/b", "testdata/c"}, ParseUnitDirPattern("::none:  testdata/a:testdata/b  :testdata/c:testdata/b"))
 }
 
 func TestSortUnits(t *testing.T) {
