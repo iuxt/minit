@@ -1,0 +1,14 @@
+# 同一 order 下，先渲染配置，再执行一次性检查。
+kind: render
+name: render-config
+group: init
+critical: true
+raw: true
+files:
+  - config/app.conf.tmpl:config/app.conf
+---
+kind: once
+name: check-config
+group: init
+critical: true
+command: ["grep", "^port=[0-9][0-9]*$", "config/app.conf"]

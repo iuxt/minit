@@ -1,0 +1,12 @@
+kind: daemon
+name: worker
+count: 2
+env:
+  INTERVAL: "10"
+shell: /bin/sh -eu
+command:
+  - |
+    while true; do
+      echo "$MINIT_UNIT_NAME is running"
+      sleep "$INTERVAL"
+    done

@@ -1,0 +1,5 @@
+kind: cron
+name: heartbeat
+cron: "@every 30s"
+immediate: true
+command: ["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"]
