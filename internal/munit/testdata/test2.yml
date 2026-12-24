@@ -1,0 +1,20 @@
+name: task-3
+kind: daemon
+count: 3
+command:
+  - sleep
+  - 5
+---
+name: task-4
+kind: cron
+cron: "@every ${DEBUG_EVERY}"
+immediate: true
+command:
+  - echo
+  - cron
+---
+name: task-5
+kind: render
+raw: true
+files:
+  - testdata/conf/*.conf
