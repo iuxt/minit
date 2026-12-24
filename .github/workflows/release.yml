@@ -3,7 +3,6 @@ name: release
 on:
   push:
     branches: [main]
-    paths: [VERSION]
     tags: ["v*.*.*"]
   pull_request:
     branches: [main]
@@ -14,11 +13,51 @@ permissions:
 
 jobs:
   test:
-    uses: ./.github/workflows/test.yml
+    runs-on: ubuntu-latest
+    outputs:
+      version_changed: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check project version and release tag
+        run: |
+          ./scripts/version.py check
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            expected="v$(./scripts/version.py get)"
+            if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
+              echo "::error::Expected release tag $expected, got $GITHUB_REF_NAME"
+              exit 1
+            fi
+          fi
+      - name: Detect VERSION changes across the entire push
+        id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            # A new branch has no previous commit.
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            files=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- VERSION)
+            if [[ -n "$files" ]]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - run: python3 -B -m unittest discover -s tests
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 -cover ./...
 
   release:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.test.outputs.version_changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,6 +97,7 @@ jobs:
 
   build:
     needs: test
+    if: github.event_name != 'push' || github.ref_type == 'tag' || needs.test.outputs.version_changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
