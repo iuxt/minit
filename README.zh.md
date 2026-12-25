@@ -15,38 +15,53 @@ minit 是用 Go 编写的轻量级容器初始化程序。将它设为容器的 
 
 ## 快速开始
 
-下面用 minit 管理一个 HTTP 服务。准备好支持 BuildKit 的 Docker、curl 和 jq，在空目录中操作即可，无需安装 Go。支持 Linux amd64 和 arm64。
+### 在现有 Dockerfile 中接入最新版
 
-**第一步，获取[最新发布版本](https://github.com/iuxt/minit/releases/latest)。** 保留标签开头的 `v`。需要重复构建同一版本时，可以记下这个标签，之后直接设置 `MINIT_TAG`。
+在最终运行阶段的 `FROM` 之后加入以下内容。构建镜像时，Docker BuildKit 会根据目标架构（Linux amd64 或 arm64）下载[最新正式版](https://github.com/iuxt/minit/releases/latest)，并赋予文件执行权限。发布新版本后，重新构建镜像即可更新 minit。
 
-```sh
-MINIT_TAG="$(curl -fsSL https://api.github.com/repos/iuxt/minit/releases/latest | jq -er '.tag_name')"
-echo "$MINIT_TAG"
+```dockerfile
+ARG TARGETARCH
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/latest/download/minit-linux-${TARGETARCH} /minit
+ENTRYPOINT ["/minit"]
 ```
 
-**第二步，创建 `Dockerfile`。** Docker 会根据目标平台设置 `TARGETARCH`。`ADD --chmod=0755` 下载对应的二进制文件并赋予执行权限。`ENTRYPOINT` 让 minit 作为 PID 1 启动，`CMD` 指定由它管理的前台服务。
+minit 作为 PID 1 启动，`CMD` 指定前台服务的启动命令。
+
+- 如果已有入口脚本，将 `ENTRYPOINT` 改为由 minit 启动该脚本，例如 `ENTRYPOINT ["/minit", "/docker-entrypoint.sh"]`。
+- 设置 `ENTRYPOINT` 会清空从基础镜像继承的 `CMD`。如果仍需使用该命令，请在当前 Dockerfile 中重新声明。
+- 如果所有服务都已在 YAML 中定义，将配置文件复制到 `/etc/minit.d/` 即可省略 `CMD`。
+
+### 启动一个 HTTP 服务
+
+在空目录中创建 `Dockerfile`，用 minit 管理 BusyBox 的 HTTP 服务。
 
 ```dockerfile
 FROM busybox:1.37
 ARG TARGETARCH
-ARG MINIT_TAG
-ADD --chmod=0755 https://github.com/iuxt/minit/releases/download/${MINIT_TAG}/minit-linux-${TARGETARCH} /minit
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/latest/download/minit-linux-${TARGETARCH} /minit
 RUN mkdir -p /www && echo "hello from minit" > /www/index.html
 ENTRYPOINT ["/minit"]
 CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
 ```
 
-**第三步，构建、启动并验证。** 在同一个终端执行以下命令。日志会显示 minit 的版本，访问本机 8080 端口应返回 `hello from minit`。最后一条命令会停止容器。
+构建并启动容器。日志会显示 minit 的版本，以下 `curl` 命令应返回 `hello from minit`。最后一条命令会停止容器。
 
 ```sh
-docker build --build-arg MINIT_TAG="${MINIT_TAG:?Set MINIT_TAG first}" -t minit-demo .
+docker build -t minit-demo .
 docker run -d --rm --name minit-demo -p 127.0.0.1:8080:8080 minit-demo
 docker logs minit-demo
-curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/
+curl -fsS --retry 5 --retry-all-errors http://127.0.0.1:8080/
 docker stop minit-demo
 ```
 
-换成自己的服务时，把 `CMD` 改为对应的前台启动命令。如果多个服务都在 YAML 中定义，可以把配置文件复制到 `/etc/minit.d/` 并省略 `CMD`。每个 Release 都附有 `SHA256SUMS`，可用于核对两个架构的二进制文件。
+### 可选：固定 minit 版本
+
+需要重复构建同一版本时，保留 `ARG TARGETARCH`，将上面的 `ADD` 替换为以下两行。标签要保留开头的 `v`。每个 Release 都附有 `SHA256SUMS`，可用于核对两个架构的二进制文件。
+
+```dockerfile
+ARG MINIT_TAG=v1.2.0
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/download/${MINIT_TAG}/minit-linux-${TARGETARCH} /minit
+```
 
 ### 进阶示例：从源码构建并管理 Redis
 
@@ -114,7 +129,7 @@ docker run --rm -e REDIS_PORT=6380 minit-redis-demo
 docker run --rm -e 'MINIT_DISABLE=&daemon,&cron' -e MINIT_QUICK_EXIT=true minit-redis-demo
 ```
 
-也可以使用上面的 Release 二进制文件。将 `demo/Dockerfile` 中的 `COPY minit /minit` 替换为快速开始中的两行 `ARG` 和一行 `ADD`，跳过本地编译，用 `docker build --build-arg MINIT_TAG="$MINIT_TAG" -t minit-redis-demo demo` 构建。
+也可以跳过本地编译。将 `demo/Dockerfile` 中的 `COPY minit /minit` 替换为快速开始中的 `ARG TARGETARCH` 和 `ADD` 两行，再执行上面的 `docker build` 和 `docker run` 命令即可。
 
 ## 配置来源
 

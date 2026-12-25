@@ -10,40 +10,53 @@ The missing `init` daemon for container
 
 ## 1. Installation
 
-### Run a web server with minit
+### Add the latest release to an existing Dockerfile
 
-Use Docker with BuildKit, curl and jq. Start in an empty directory. The example downloads a Linux binary for amd64 or arm64 and needs no local Go installation.
+Add these lines after `FROM` in the final stage. At build time, Docker BuildKit downloads the [latest release](https://github.com/iuxt/minit/releases/latest) for the target platform (Linux amd64 or arm64) and makes the binary executable. Rebuild the image to pick up a new release.
 
-**1. Get the latest [release](https://github.com/iuxt/minit/releases/latest) tag.** Keep the leading `v`. To repeat a build later, save this tag and reuse it.
-
-```sh
-MINIT_TAG="$(curl -fsSL https://api.github.com/repos/iuxt/minit/releases/latest | jq -er '.tag_name')"
-echo "$MINIT_TAG"
+```dockerfile
+ARG TARGETARCH
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/latest/download/minit-linux-${TARGETARCH} /minit
+ENTRYPOINT ["/minit"]
 ```
 
-**2. Save this as `Dockerfile`.** Docker sets `TARGETARCH` for the target platform. `ADD --chmod=0755` installs the executable. Docker starts minit as PID 1 and passes the foreground HTTP server command to it.
+minit runs as PID 1. Use `CMD` for your foreground command.
+
+- If you already have an entrypoint script, replace the `ENTRYPOINT` line with one that runs the script through minit, for example `ENTRYPOINT ["/minit", "/docker-entrypoint.sh"]`.
+- Setting `ENTRYPOINT` clears any `CMD` inherited from the base image. Declare that command again if you need it.
+- If YAML files define all services, copy them to `/etc/minit.d/` and omit `CMD`.
+
+### Run a web server with minit
+
+In an empty directory, save this as `Dockerfile` to run the BusyBox HTTP server under minit.
 
 ```dockerfile
 FROM busybox:1.37
 ARG TARGETARCH
-ARG MINIT_TAG
-ADD --chmod=0755 https://github.com/iuxt/minit/releases/download/${MINIT_TAG}/minit-linux-${TARGETARCH} /minit
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/latest/download/minit-linux-${TARGETARCH} /minit
 RUN mkdir -p /www && echo "hello from minit" > /www/index.html
 ENTRYPOINT ["/minit"]
 CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
 ```
 
-**3. Build, run and verify.** Use the same shell. The logs show the minit version and the HTTP request returns `hello from minit`. The last command stops the container.
+Build and start the container. The logs show the minit version, and `curl` should return `hello from minit`. The last command stops the container.
 
 ```sh
-docker build --build-arg MINIT_TAG="${MINIT_TAG:?Set MINIT_TAG first}" -t minit-demo .
+docker build -t minit-demo .
 docker run -d --rm --name minit-demo -p 127.0.0.1:8080:8080 minit-demo
 docker logs minit-demo
-curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/
+curl -fsS --retry 5 --retry-all-errors http://127.0.0.1:8080/
 docker stop minit-demo
 ```
 
-Replace `CMD` with your own foreground command. To run multiple services, copy YAML files into `/etc/minit.d/` and omit `CMD` if the files define all services. Each release includes `SHA256SUMS` for both binaries.
+### Pin a minit version (optional)
+
+To reuse the same version across builds, keep `ARG TARGETARCH` and replace the `ADD` instruction with these two lines. Include the leading `v` in the tag. Each release includes `SHA256SUMS` for both binaries.
+
+```dockerfile
+ARG MINIT_TAG=v1.2.0
+ADD --chmod=0755 https://github.com/iuxt/minit/releases/download/${MINIT_TAG}/minit-linux-${TARGETARCH} /minit
+```
 
 ### Building from source
 
